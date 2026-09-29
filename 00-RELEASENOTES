@@ -11,6 +11,92 @@ Upgrade urgency levels:
 | CRITICAL | There is a critical bug affecting MOST USERS. Upgrade ASAP.         |
 | SECURITY | There are security fixes in the release.                            |
 
+Valkey 9.1.2  -  Released Mon 31 August 2026
+--------------------------------------------
+
+Upgrade urgency SECURITY: This release includes security fixes we recommend you apply as soon as possible.
+
+### Security Fixes
+* GHSA-jcj7-v34w-v9vv: Fix a use-after-free in RDMA connection handling that could allow an authenticated client to crash the server using CLIENT KILL. Only affects servers built with USE_RDMA and configured with an RDMA listener (#4534)
+* GHSA-fq2f-crmw-q97r: Fix an unauthenticated use-after-free of the Lua interpreter state, caused by a process-global script debugger command table that cached a raw pointer to a freed interpreter and was never invalidated (#4574)
+
+### Bug Fixes
+* Fix a double-free crash when a module timer callback stops its own timer with `ValkeyModule_StopTimer` by @quanyeyang (#4211)
+* Fix torn RESP3 push frames when a client publishes to a channel it is also subscribed to, which could desync client libraries by @quanyeyang (#4253)
+* Listpacks are now always validated on RDB load and RESTORE, preventing deferred assertion crashes; `sanitize-dump-payload` and its ACL flags become no-ops by @jjuleslasarte (#3721)
+* Fix crashes, hangs, and CPU spinning when the RDMA transport is used together with I/O threads by @quanyeyang (#3611)
+* RESET now clears the `CLIENT IMPORT-SOURCE` flag, so reused pooled connections return to normal expiration semantics by @tjade273 (#3973)
+* Truncate a partially written MULTI block from the AOF on short read, preventing loss of newer writes after a later restart by @chzhoo (#4342)
+* Fix an ACL bypass where duplicate STORE/STOREDIST options let GEORADIUS write or delete keys outside the user's permitted patterns by @tjade273 (#3971)
+* Fix command log redaction leaking between commands in a MULTI transaction and missing for commands executed from scripts by @madolson (#4323)
+* Fix a use-after-free crash when a module's cluster message type is received after the module is unloaded by @enjoy-binbin (#4360)
+* Fix out-of-bounds access for cluster module message type 255, which is now a valid, dispatchable message type by @enjoy-binbin (#4410)
+* AOF loading no longer performs ACL checks on replayed commands, preventing silent data loss when the default user is disabled by @lukepalmer (#3984)
+* Fix a client memory accounting leak on replicas that inflated the `mem_clients_normal` INFO field after primary disconnections by @enjoy-binbin (#4395)
+* Fix a permanent client deadlock when a blocking command like BLPOP is followed by a partially delivered pipelined command by @foobar (#4531)
+* HGETEX now requires write permission on the key, closing an ACL gap that let read-only users change field TTLs or delete fields by @ranshid (#4576)
+* Compare the whole TLS certificate CN during authentication, so an embedded NUL can no longer impersonate another ACL user by @madolson (#4577)
+* Fix atomic slot migration failures with I/O threads by not offloading the export job's writes while snapshotting by @satheeshaGowda (#4104)
+* Reject invalid slot import ranges when loading an RDB, so corrupted files can no longer create bad migration jobs by @enjoy-binbin (#4229)
+* Reject RDB slot import records with an invalid job name length, preventing an out-of-bounds read at startup by @quanyeyang (#4210)
+* MOVE and COPY now check ACL access to the current database, so users can no longer exfiltrate keys from an unauthorized DB by @cjx-zar (#4155)
+* Fix a crash on COPY with a trailing DB option during slot migration, and block cross-DB COPY regardless of option order by @madolson (#4301)
+* Fix a server panic when pipelined commands with invalid arity reach the key prefetcher with I/O threads enabled by @madolson (#4302)
+* HPERSIST, HTTL, HPTTL, HEXPIRETIME, and HPEXPIRETIME now return a syntax error when the FIELDS keyword is missing by @cjx-zar (#4300)
+* Fix a race between TLS I/O-thread writes and reads that could leave slot migration export jobs stuck until timeout by @jjuleslasarte (#4320)
+* Fix a signed overflow that let very large hash field expiration times (e.g. via HPEXPIREAT) crash the server by @ranshid (#4312)
+* Fix a frozen monotonic clock on hosts with unsynchronized TSC that stopped background tasks and key expiration by @quanyeyang (#4346)
+* Fix a stack overflow crash when retrying a failed TLS write with a large reply by @murphyjacob4 (#4307)
+* Fix the `--check-system` clocksource check to skip hosts using a hardware clock and suggest only actually available clocksources by @quanyeyang (#4272)
+* Fix an assertion failure with I/O threads when a blocked client's pending command was processed again before unblocking by @quanyeyang (#4376)
+* Sentinel no longer loads the built-in Lua scripting engine, removing a spurious warning at startup by @enjoy-binbin (#4327)
+* Validate channel, message, and module payload lengths in cluster bus packets, preventing forged packets from crashing nodes by @tjade273 (#3972)
+* Harden stream validation on RDB load and RESTORE so crafted payloads can no longer crash the server on later commands by @madolson (#3922)
+* Reject stream payloads with mismatched live/deleted record counts, preventing XDEL from destroying unaccounted entries by @roshkhatri (#4381)
+* Skip unnecessary post-read processing with I/O threads on socket and TLS connections, restoring small-payload throughput by @quanyeyang (#4401)
+* Fix a use-after-free crash when serving clients blocked on the same key if one client is freed during processing by @quanyeyang (#4212)
+* Avoid an unneeded client lookup per write completion with I/O threads on socket and TLS connections, improving pipelined throughput by @dgershko (#4440)
+* Fix CLUSTER SLOT-STATS ORDERBY returning wrong ordering when slot counters differ by more than 2^31 by @jzy1688 (#4459)
+* Fix slot migration failures with I/O threads and TLS by keeping the export job's ACK reads on the main thread while snapshotting by @satheeshaGowda (#4559)
+
+Valkey 9.1.1  -  Released Tue 21 July 2026
+------------------------------------------
+
+Upgrade urgency SECURITY: This release includes security fixes we recommend you apply as soon as possible.
+
+### Security Fixes
+* CVE-2026-56684: Fix a use-after-free in TLS connection handling that could allow an authenticated client to achieve remote code execution using CLIENT KILL (#4234)
+* CVE-2026-63639: Reject corrupt stream RDB files containing a shared NACK across consumers, which could allow remote code execution. Reported by @z0v3r1n and @lifip. (#4073)
+
+### Bug Fixes
+* Omit the implicit `alldbs` ACL rule from `ACL LIST`, `ACL SAVE` and `CONFIG REWRITE` so older versions can parse the output by @dvkashapov (#3964)
+* Improve throughput when IO threads are enabled by offloading object deallocation from the main thread by @roshkhatri (#3938)
+* Fix use-after-free crash when `ACL LOAD` removes a user whose authenticated client has its close deferred by @ranshid (#3800)
+* Enforce `db=` ACL permissions on every DB clause of `COPY`, closing a bypass with `REPLACE` or repeated DB tokens by @enjoy-binbin (#3801)
+* Enforce database-level ACLs for `CLUSTER FLUSHSLOT`, which removes keys from all databases by @enjoy-binbin (#3806)
+* Fix use-after-free in the module API when unregistering the first registered cluster message receiver by @eifrah-aws (#3846)
+* Fix `HRANDFIELD` with a positive count looping forever when non-expired fields are fewer than the requested count by @cjx-zar (#4047)
+* Fix clients left on the wrong database after module keyspace notifications for `MOVE` and `COPY` by @enjoy-binbin (#4024)
+* Fix Sentinel crash during coordinated failover when the command link to the old primary disconnects by @lukepalmer (#4068)
+* Fix crash when active hash field expiration leaves a single-entry expiry bucket whose last field is later removed by @ranshid (#3950)
+* Fix assertion in `HEXPIRE`, `HGETDEL` and `HPERSIST` when a module blocks the client in a keyspace notification callback by @enjoy-binbin (#3743)
+* Fix undefined behavior in the failover delay calculation when `cluster-node-timeout` is below 30 milliseconds by @enjoy-binbin (#3941)
+* Reject zipmap RESTORE/RDB payloads with overflowing length fields that could cause out-of-bounds access on 32-bit builds by @madolson (#3920)
+* Reject NAN scores in listpack and ziplist encoded sorted sets on RDB/RESTORE load, preventing a crash on skiplist conversion by @madolson (#3921)
+* Fix corrupted replies (dropped leading bytes) caused by a reply buffer race when IO threads are enabled by @nanyan0312 (#4060)
+* Fix startup crash on 32-bit systems where time_t is 64-bit (such as Alpine 3.23) when generating `INFO` output by @chenshi5012 (#3787)
+* `HGETDEL` now returns a syntax error when the `FIELDS` keyword is missing or misplaced by @lcxn123 (#4049)
+* `COMMAND INFO` in RESP3 now returns the subcommands field as an array instead of a set for commands without subcommands by @rickrams (#3939)
+* Send the replica version on the dual-channel RDB connection so full syncs with newer encodings like hash field TTLs succeed by @hpatro (#4105)
+* Fix duplicate failure handling and an invalid reply sequence in cluster slot migration by @chx9 (#3723)
+* Reject control characters in `SENTINEL SET` values to prevent config-file injection via Sentinel config rewrite by @eifrah-aws (#3847)
+* Reject control characters and delimiters in cluster AUX fields and validate `cluster-announce-ip` to prevent nodes.conf injection by @eifrah-aws (#3848)
+* Redact key names and user data from more server log messages when `hide-user-data-from-log` is enabled by @zackcam (#3872)
+* `ACL LOG` now reports the denied database ID for `COPY` instead of the command name when `db=` access is denied by @enjoy-binbin (#3888)
+* Fix garbled shard IDs in the cluster UPDATE message log line by @enjoy-binbin (#3942)
+* Fix negative `master_sync_total_bytes` in `INFO replication` during disk-based sync when the RDB exceeds 2GB by @chx9 (#3811)
+* Increase the maximum process title length from 255 to 1024 characters to avoid truncation with long paths by @pkhartsk (#3843)
+
 Valkey 9.1.0 GA - Released Tue May 19 2026
 ---------------------
 
@@ -154,6 +240,7 @@ new features, performance improvements, and bug fixes.
 * Daejun Kim @djk1027
 * Daniil Kashapov @dvkashapov
 * Deepak Nandihalli @deepakrn
+* dgershko @dgershko
 * Diego Ciciani @diegociciani
 * eifrah-aws @eifrah-aws
 * Evgeny Barskiy @ebarskiy
@@ -168,17 +255,22 @@ new features, performance improvements, and bug fixes.
 * Jeff Duffy @jaduffy
 * jiegang0219 @jiegang0219
 * Jim Brunner @JimB123
+* jjuleslasarte @jjuleslasarte
 * Johan Bergström @jbergstroem
 * John @johnufida
 * Joseph Heyburn @jdheyburn
 * Jun Yeong Kim @junyeong0619
+* jzy1688 @jzy1688
 * Katie Holly @Fusl
 * Ken @otherscase
 * korjeek @korjeek
 * Kurt McKee @kurtmckee
 * Kyle J. Davis @stockholmux
 * Kyle Kim @kyle-yh-kim
+* lcxn123 @lcxn123
 * Leon Anavi @leon-anavi
+* lovelypiska @chx9
+* Luke Palmer @lukepalmer
 * Madelyn Olson @madolson
 * Mangat Singh Toor @immangat
 * Marc Jakobi @mrcjkb
@@ -186,23 +278,25 @@ new features, performance improvements, and bug fixes.
 * Marvin Rösch @marvinroesch
 * Murad Shahmammadli @MuradSh
 * NAM UK KIM @namuk2004
+* nanyan @nanyan0312
 * Nikhil Manglore @Nikhil-Manglore
 * Ouri Half @ouriamzn
 * Patrik Hermansson @phermansson
 * Ping Xie @PingXie
-* Quanye Yang @Ada-Church-Closure
+* pkhartsk @pkhartsk
 * Quanye Yang @quanyeyang
 * Raghav Muddur @nmvk
 * Rain Valentine @rainsupreme
 * Ran Shidlansik @ranshid
 * Ricardo Dias @rjd15372
+* Rick Ramsay @rickrams
 * Ritoban Dutta @ritoban23
 * Roshan Khatri @roshkhatri
 * ruihong123 @ruihong123
 * Sachin Venkatesha Murthy @sachinvmurthy
 * sananes @yaronsananes
 * Sarthak Aggarwal @sarthakaggarwal97
-* Satheesha CH Gowda @satheesha
+* Satheesha CH Gowda @satheeshaGowda
 * Saurabh K @smkher
 * Seungmin Lee @sungming2
 * Shinobu Nunotaba @Ada-Church-Closure
@@ -210,8 +304,12 @@ new features, performance improvements, and bug fixes.
 * skyfirelee @artikell
 * Sourav Singh Rawat @frostzt
 * stydxm @stydxm
+* sushil paneru @sushilpaneru1
+* Taeknology @Taeknology
 * Ted Lyngmo @TedLyngmo
+* Tjaden Hess @tjade273
 * Tony Wooster @twooster
+* Tristan Su @foobar
 * uriyage @uriyage
 * Vadym Khoptynets @poiuj
 * Venkat Pamulapati @ChiliPaneer
@@ -225,6 +323,8 @@ new features, performance improvements, and bug fixes.
 * Yana Molodetsky @yanamolo
 * Yang Zhao @yang-z-o
 * Yiwen Zhang @YiwenZhang12
+* yulazariy @yulazariy
 * yzc-yzc @yzc-yzc
+* zackcam @zackcam
 * zhaozhao.zz @soloestoy
 * Zhijun Liao @zhijun42

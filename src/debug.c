@@ -40,6 +40,8 @@
 #include "sds.h"
 #include "module.h"
 
+#include "tls.h"
+
 #include <arpa/inet.h>
 #include <signal.h>
 #include <dlfcn.h>
@@ -525,6 +527,12 @@ void debugCommand(client *c) {
             "    When set to 1, slot migrations will be prevented from pausing on the source node.",
             "SLOTMIGRATION PREVENT-FAILOVER <0|1>",
             "    When set to 1, slot migrations will be prevented from performing the slot-level failover on the target node.",
+            "FORCE-FREE-PRIMARY-ASYNC <0|1>",
+            "    Force freeClient on primary to use async path.",
+            "PROTECT-CLIENT <id>",
+            "    Protect a client from being freed, forcing deferred close.",
+            "FORCE-TLS-WRITE-ERROR <0|1>",
+            "    Force TLS write error for testing.",
             NULL};
         addExtendedReplyHelp(c, help, clusterDebugCommandExtendedHelp());
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "segfault")) {
@@ -1069,6 +1077,34 @@ void debugCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "force-free-primary-async") && c->argc == 3) {
         server.debug_force_free_primary_async = atoi(objectGetVal(c->argv[2]));
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "protect-client") && c->argc == 3) {
+        char *endptr;
+        errno = 0;
+        uint64_t id = strtoull(objectGetVal(c->argv[2]), &endptr, 10);
+        if (errno == ERANGE || endptr == objectGetVal(c->argv[2]) || *endptr != '\0') {
+            addReplyError(c, "Invalid client id");
+            return;
+        }
+        client *target = lookupClientByID(id);
+        if (target) {
+            protectClient(target);
+            addReply(c, shared.ok);
+        } else {
+            addReplyError(c, "No such client");
+        }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "force-tls-write-error") && c->argc == 3) {
+#ifdef USE_OPENSSL
+        long val;
+        if (getLongFromObjectOrReply(c, c->argv[2], &val, NULL) != C_OK) return;
+        if (val < 0 || val > 1) {
+            addReplyError(c, "Value must be 0 or 1");
+            return;
+        }
+        server.debug_force_tls_write_error = val;
+        addReply(c, shared.ok);
+#else
+        addReplyError(c, "TLS is not enabled");
+#endif
     } else if (!handleDebugClusterCommand(c)) {
         addReplySubcommandSyntaxError(c);
         return;
@@ -2065,7 +2101,11 @@ void logCurrentClient(client *cc, const char *title) {
         key = getDecodedObject(cc->argv[1]);
         val = dbFind(cc->db, objectGetVal(key));
         if (val) {
-            serverLog(LL_WARNING, "key '%s' found in DB containing the following object:", (char *)objectGetVal(key));
+            if (server.hide_user_data_from_log) {
+                serverLog(LL_WARNING, "key '*redacted*' found in DB containing the following object:");
+            } else {
+                serverLog(LL_WARNING, "key '%s' found in DB containing the following object:", (char *)objectGetVal(key));
+            }
             serverLogObjectDebugInfo(val);
         }
         decrRefCount(key);
