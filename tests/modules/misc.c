@@ -463,6 +463,27 @@ int test_rm_call_flags(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc
     return VALKEYMODULE_OK;
 }
 
+/* Exercise script-mode validation without requesting error replies. */
+int test_call_script_mode(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    const char *cmd = ValkeyModule_StringPtrLen(argv[1], NULL);
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, cmd, "S");
+    int call_errno = errno;
+    const char *errno_name;
+    switch (call_errno) {
+    case 0: errno_name = "0"; break;
+    case ENOENT: errno_name = "ENOENT"; break;
+    case EINVAL: errno_name = "EINVAL"; break;
+    case ESPIPE: errno_name = "ESPIPE"; break;
+    default: errno_name = "UNKNOWN"; break;
+    }
+    ValkeyModule_ReplyWithArray(ctx, 2);
+    ValkeyModule_ReplyWithSimpleString(ctx, reply ? "OK" : "ERR");
+    ValkeyModule_ReplyWithSimpleString(ctx, errno_name);
+    if (reply) ValkeyModule_FreeCallReply(reply);
+    return VALKEYMODULE_OK;
+}
+
 /* Reply handler used by VM_CallArgv wrappers: forwards the raw RESP reply to the client */
 static int misc_call_argv_reply_handler(void *ctx, ValkeyModuleCtx *mctx, const char *proto, size_t proto_len) {
     UNUSED(ctx);
@@ -659,6 +680,26 @@ int test_malloc_api(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return VALKEYMODULE_OK;
 }
 
+/* nmemb * size wraps to 2, so a correct calloc must fail rather than return 2 bytes. */
+int test_trycalloc_overflow(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    UNUSED(argc);
+
+    void *p = ValkeyModule_TryCalloc(SIZE_MAX / 2 + 2, 2);
+    int failed = p == NULL;
+    ValkeyModule_Free(p);
+    return ValkeyModule_ReplyWithBool(ctx, failed);
+}
+
+/* Same wrapping product as above, which must panic. */
+int test_calloc_overflow(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    UNUSED(argv);
+    UNUSED(argc);
+
+    ValkeyModule_Free(ValkeyModule_Calloc(SIZE_MAX / 2 + 2, 2));
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 int test_keyslot(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     /* Static check of the ClusterKeySlot + ClusterCanonicalKeyNameInSlot
      * round-trip for all slots. */
@@ -733,7 +774,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.rm_call", test_rm_call,"allow-stale", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
-    if (ValkeyModule_CreateCommand(ctx, "test.rm_call_flags", test_rm_call_flags,"allow-stale", 0, 0, 0) == VALKEYMODULE_ERR)
+    if (ValkeyModule_CreateCommand(ctx, "test.rm_call_flags", test_rm_call_flags, "allow-stale", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.call_script_mode", test_call_script_mode, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.rm_call_replicate", test_rm_call_replicate,"allow-stale", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
@@ -754,6 +797,10 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx, "test.clear_n_events", test_clear_n_events,"", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.malloc_api", test_malloc_api,"", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.trycalloc_overflow", test_trycalloc_overflow, "", 0, 0, 0) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "test.calloc_overflow", test_calloc_overflow, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "test.keyslot", test_keyslot, "", 0, 0, 0) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;

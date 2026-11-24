@@ -1998,7 +1998,11 @@ void disconnectReplicas(void) {
         client *replica = (client *)ln->value;
         /* If we are going to disconnect all replicas, there is no need to protect the rdb channel. */
         replica->flag.protected_rdb_channel = 0;
-        freeClient(replica);
+        /* The replica may be the client running this command. */
+        if (replica == server.current_client)
+            freeClientAsync(replica);
+        else
+            freeClient(replica);
     }
 }
 
@@ -2762,9 +2766,14 @@ static void proceedToUnwritten(replyIOV *reply, int nwritten) {
 static int writevToClient(client *c) {
     int iovmax = min(IOV_MAX, c->conn->iovcnt);
     struct iovec iov_arr[iovmax];
-    /* iov_arr can accommodate iovmax / NUM_OF_IOV_PER_BULK_STR full bulk string replies
-     * and one partial bulk reply */
-    char prefixes[iovmax / NUM_OF_IOV_PER_BULK_STR + 1][BULK_STR_LEN_PREFIX_MAX_SIZE];
+    /* Each referenced bulk string needs a $<length>\r\n prefix slot.
+     * A non-empty string costs NUM_OF_IOV_PER_BULK_STR (3) iov entries;
+     * an empty string costs only 2 because addPlainBufferToReplyIOV skips
+     * the zero-length data iov. The worst-case prefix count is therefore
+     * iovmax/2. The +1 is needed because when iovmax is even the last CRLF
+     * fills iov_arr before limit_reached is set, so the loop writes one more
+     * prefix entry before discovering the array is full. */
+    char prefixes[iovmax / 2 + 1][BULK_STR_LEN_PREFIX_MAX_SIZE];
     char crlf[2] = {'\r', '\n'};
     size_t bufcnt = 0;
 
@@ -3969,14 +3978,26 @@ int processCommandAndResetClient(client *c) {
     int deadclient = 0;
     client *old_client = server.current_client;
     server.current_client = c;
+    /* Commands of blocked clients served after this command can evict clients. Mark this
+     * client so evictClients() skips it while it is still up the call stack. A client is
+     * never processed again while it is already processing a command. */
+    serverAssert(!c->flag.processing_command);
+    c->flag.processing_command = 1;
     if (processCommand(c) == C_OK) {
         commandProcessed(c);
         /* Update the client's memory to include output buffer growth following the
          * processed command. */
         if (c->conn) updateClientMemUsageAndBucket(c);
+        c->flag.processing_command = 0;
     }
 
-    if (server.current_client == NULL) deadclient = 1;
+    if (server.current_client == NULL) {
+        deadclient = 1;
+    } else {
+        /* processCommand() may return C_ERR with the client only scheduled for an
+         * async close, so clear the flag while it is still allocated. */
+        c->flag.processing_command = 0;
+    }
     /*
      * Restore the old client, this is needed because when a script
      * times out, we will get into this code from processEventsWhileBlocked.
@@ -5866,6 +5887,15 @@ void helloCommand(client *c) {
     long long ver = 0;
     int next_arg = 1;
 
+    /* Redact credentials before any validation, since a rejected command is
+     * still shown in MONITOR and the commandlog. */
+    for (int j = 1; j < c->argc; j++) {
+        if (strcasecmp(objectGetVal(c->argv[j]), "AUTH")) continue;
+        if (j + 1 < c->argc) redactClientCommandArgument(c, j + 1);
+        if (j + 2 < c->argc) redactClientCommandArgument(c, j + 2);
+        j += 2;
+    }
+
     if (c->argc >= 2) {
         if (getLongLongFromObjectOrReply(c, c->argv[next_arg++], &ver,
                                          "Protocol version is not an integer or out of range") != C_OK) {
@@ -5885,8 +5915,6 @@ void helloCommand(client *c) {
         int moreargs = (c->argc - 1) - j;
         const char *opt = objectGetVal(c->argv[j]);
         if (!strcasecmp(opt, "AUTH") && moreargs >= 2) {
-            redactClientCommandArgument(c, j + 1);
-            redactClientCommandArgument(c, j + 2);
             username = c->argv[j + 1];
             password = c->argv[j + 2];
             j += 2;
@@ -6658,12 +6686,21 @@ void evictClients(void) {
     size_t client_eviction_limit = getClientEvictionLimit();
     if (client_eviction_limit == 0) return;
 
+    /* Variable to track memory of skipped clients that will be evicted later */
+    size_t pending_freed = 0;
+
     while (server.stat_clients_type_memory[CLIENT_TYPE_NORMAL] +
                server.stat_clients_type_memory[CLIENT_TYPE_PUBSUB] >
-           client_eviction_limit) {
+           client_eviction_limit + pending_freed) {
         listNode *ln = listNext(&bucket_iter);
         if (ln) {
             client *c = ln->value;
+            if (c->flag.processing_command && c != server.current_client) {
+                /* This client is further up the call stack and its caller still uses it, so it can't be
+                 * freed here. Count its memory as pending so others are not evicted in its place. */
+                pending_freed += c->last_memory_usage;
+                continue;
+            }
             sds ci = catClientInfoString(sdsempty(), c, server.hide_user_data_from_log);
             serverLog(LL_NOTICE, "Evicting client: %s", ci);
             if (freeClient(c)) server.stat_evictedclients++;

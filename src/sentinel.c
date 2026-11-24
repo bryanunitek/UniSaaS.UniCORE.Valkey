@@ -2657,7 +2657,8 @@ void sentinelRefreshInstanceInfo(sentinelValkeyInstance *ri, const char *info) {
     /* Handle replicas replicating to a different primary address. */
     if ((ri->flags & SRI_REPLICA) && role == SRI_REPLICA &&
         (ri->replica_primary_port != ri->primary->addr->port ||
-         !sentinelAddrEqualsHostname(ri->primary->addr, ri->replica_primary_host))) {
+         (ri->replica_primary_host &&
+          !sentinelAddrEqualsHostname(ri->primary->addr, ri->replica_primary_host)))) {
         mstime_t wait_time = ri->primary->failover_timeout;
 
         /* Make sure the primary is sane before reconfiguring this instance
@@ -3815,7 +3816,8 @@ void sentinelCommand(client *c) {
             "    Show a list of Sentinel instances for this primary and their state.",
             "SET <primary-name> <option> <value> [<option> <value> ...]",
             "    Set configuration parameters for certain primaries.",
-            "SIMULATE-FAILURE [CRASH-AFTER-ELECTION] [CRASH-AFTER-PROMOTION] [HELP]",
+            "SIMULATE-FAILURE (CRASH-AFTER-ELECTION|CRASH-AFTER-PROMOTION|HELP) "
+            "[(CRASH-AFTER-ELECTION|CRASH-AFTER-PROMOTION|HELP) ...]",
             "    Simulate a Sentinel crash.",
             NULL,
         };
@@ -4115,7 +4117,8 @@ void sentinelCommand(client *c) {
         dictReleaseIterator(di);
         if (primaries_local != sentinel.primaries) dictRelease(primaries_local);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "simulate-failure")) {
-        /* SENTINEL SIMULATE-FAILURE [CRASH-AFTER-ELECTION] [CRASH-AFTER-PROMOTION] [HELP] */
+        /* SENTINEL SIMULATE-FAILURE (CRASH-AFTER-ELECTION|CRASH-AFTER-PROMOTION|HELP)
+         * [(CRASH-AFTER-ELECTION|CRASH-AFTER-PROMOTION|HELP) ...] */
         int j;
 
         sentinel.simfailure_flags = SENTINEL_SIMFAILURE_NONE;
@@ -4508,21 +4511,24 @@ void sentinelCheckSubjectivelyDown(sentinelValkeyInstance *ri) {
 void sentinelCheckObjectivelyDown(sentinelValkeyInstance *primary) {
     dictIterator *di;
     dictEntry *de;
-    unsigned int quorum = 0, odown = 0;
+    unsigned int quorum = 1, odown = 0; /* Count the current sentinel. */
+    mstime_t now = mstime();
 
-    if (primary->flags & SRI_S_DOWN) {
-        /* Is down for enough sentinels? */
-        quorum = 1; /* the current sentinel. */
-        /* Count all the other sentinels. */
-        di = dictGetIterator(primary->sentinels);
-        while ((de = dictNext(di)) != NULL) {
-            sentinelValkeyInstance *ri = dictGetVal(de);
+    /* Expire stale replies even when the primary is healthy, before counting
+     * the other sentinels towards the quorum. */
+    di = dictGetIterator(primary->sentinels);
+    while ((de = dictNext(di)) != NULL) {
+        sentinelValkeyInstance *ri = dictGetVal(de);
 
-            if (ri->flags & SRI_PRIMARY_DOWN) quorum++;
+        if (now - ri->last_primary_down_reply_time > sentinel_ask_period * 5) {
+            ri->flags &= ~SRI_PRIMARY_DOWN;
+            sdsfree(ri->leader);
+            ri->leader = NULL;
         }
-        dictReleaseIterator(di);
-        if (quorum >= primary->quorum) odown = 1;
+        if (ri->flags & SRI_PRIMARY_DOWN) quorum++;
     }
+    dictReleaseIterator(di);
+    if ((primary->flags & SRI_S_DOWN) && quorum >= primary->quorum) odown = 1;
 
     /* Set the flag accordingly to the outcome. */
     if (odown) {
@@ -4591,15 +4597,7 @@ void sentinelAskPrimaryStateToOtherSentinels(sentinelValkeyInstance *primary, in
     di = dictGetIterator(primary->sentinels);
     while ((de = dictNext(di)) != NULL) {
         sentinelValkeyInstance *ri = dictGetVal(de);
-        mstime_t elapsed = mstime() - ri->last_primary_down_reply_time;
         int retval;
-
-        /* If the primary state from other sentinel is too old, we clear it. */
-        if (elapsed > sentinel_ask_period * 5) {
-            ri->flags &= ~SRI_PRIMARY_DOWN;
-            sdsfree(ri->leader);
-            ri->leader = NULL;
-        }
 
         /* Only ask if primary is down to other sentinels if:
          *
