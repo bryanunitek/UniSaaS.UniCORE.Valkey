@@ -1018,6 +1018,22 @@ start_server {tags {"introspection"}} {
         $rd close
     } {0} {needs:repl}
 
+    test {MONITOR redacts credentials of rejected commands} {
+        set rd [valkey_deferring_client]
+        $rd monitor
+        $rd read ; # Discard the OK
+
+        catch {r hello 4 AUTH not-real not-a-password} _
+        catch {r hello 3 AUTH not-a-password} _
+        catch {r auth not-real not-a-password extra} _
+        catch {r migrate [srv 0 host] [srv 0 port] key 9 5000 bogus AUTH not-a-password} _
+
+        for {set i 0} {$i < 4} {incr i} {
+            assert_no_match {*not-a-password*} [$rd read]
+        }
+        $rd close
+    } {0} {needs:repl}
+
     test {MONITOR correctly handles multi-exec cases} {
         set rd [valkey_deferring_client]
         $rd monitor
@@ -1994,5 +2010,23 @@ test {CONFIG hash-seed is immutable and settable at startup} {
         assert_error "ERR CONFIG SET failed (possibly related to argument 'hash-seed') - can't set immutable config*" {
             r config set hash-seed newseed
         }
+    }
+} {} {external:skip}
+
+# A sysfs attribute reports a size of 4096 but reads back far fewer bytes,
+# which gives a deterministic short read of the old config file.
+test {CONFIG REWRITE fails when the old config file reads short} {
+    set sysfs_file /sys/kernel/mm/transparent_hugepage/enabled
+    if {![file readable $sysfs_file] || [file size $sysfs_file] <= [string length [exec cat $sysfs_file]]} {
+        skip "$sysfs_file is missing or does not read short"
+    }
+    start_server {tags {"introspection"}} {
+        set config_file [srv 0 config_file]
+        file rename $config_file $config_file.bak
+        file link -symbolic $config_file $sysfs_file
+        catch {r config rewrite} err
+        file delete $config_file
+        file rename $config_file.bak $config_file
+        assert_match {ERR Rewriting config file: *} $err
     }
 } {} {external:skip}

@@ -973,9 +973,30 @@ start_server {tags {"repl external:skip"} overrides {save ""}} {
                         # Let one replica hit repl-timeout while the slow reader
                         # is paused, then restore a generous timeout so the
                         # remaining replica can finish the streamed RDB.
+                        #
+                        # The disconnect can land in either of two branches in
+                        # replication.c serverCron (see src/replication.c around
+                        # the "Disconnecting timedout replica" emitters):
+                        #   - "(full sync)"      WAIT_BGSAVE_END + rdb_child_type == SOCKET
+                        #   - "(streaming sync)" REPLICA_STATE_ONLINE
+                        # On some platforms (notably macOS CI) the RDB child can
+                        # exit and clear rdb_child_type in the same serverCron
+                        # tick as the disconnect check, closing the (full sync)
+                        # window; the timed-out replica is by then already
+                        # promoted via replicaPutOnline() and the disconnect
+                        # surfaces on the (streaming sync) path instead. Both
+                        # are legitimate timeout-driven disconnects.
                         $master config set repl-timeout 2
-                        wait_for_log_messages -2 {"*Disconnecting timedout replica (full sync)*"} $loglines 100 100
+                        wait_for_log_messages -2 {
+                            "*Disconnecting timedout replica (full sync)*"
+                            "*Disconnecting timedout replica (streaming sync)*"
+                        } $loglines 100 100
                         $master config set repl-timeout 60
+                        # Guard against silently broadening the assertion: the
+                        # slow replica must time out exactly once across both
+                        # branches in this subcase.
+                        assert_equal 1 [count_log_message -2 "Disconnecting timedout replica"] \
+                            "expected exactly one 'Disconnecting timedout replica' log entry (full sync or streaming sync) for the slow replica"
                     }
 
                     # Use a single generous budget for all subcases; successful
@@ -1015,7 +1036,15 @@ start_server {tags {"repl external:skip"} overrides {save ""}} {
                         }
                     }
                     if {$all_drop == "timeout"} {
-                        wait_for_log_messages -2 {"*Diskless rdb transfer, done reading from pipe, 1 replicas still up*"} $loglines 1 1
+                        # A full sync timeout removes the replica before pipe EOF,
+                        # while a streaming sync timeout happens after pipe EOF.
+                        if {[count_log_message -2 "Disconnecting timedout replica (full sync)"] == 1} {
+                            set expected_replicas 1
+                        } else {
+                            set expected_replicas 2
+                        }
+                        set expected_pipe_log [list "*Diskless rdb transfer, done reading from pipe, $expected_replicas replicas still up*"]
+                        wait_for_log_messages -2 $expected_pipe_log $loglines 1 1
                         # master disconnected the slow replica, remove from array
                         set replicas_alive [lreplace $replicas_alive 0 0]
                         # release it
@@ -1715,4 +1744,41 @@ start_server {tags {"repl external:skip cluster:skip"}} {
             }
         }
     }
+}
+
+if {!$::tls} { ;# fake_redis_node doesn't support TLS
+# REPLICAOF on a primary synthesizes a cached primary from itself, so start
+# the server as a replica instead: it then has no cached primary and sends
+# PSYNC ? -1.
+set fake_port [find_available_port $::baseport $::portcount]
+start_server [list tags {"repl external:skip cluster:skip"} overrides [list replicaof "127.0.0.1 $fake_port"]] {
+    test "Replica rejects +CONTINUE reply to PSYNC when there is no cached primary" {
+        # The fake primary matches the handshake commands exactly, so pin
+        # the capabilities the replica announces.
+        r config set dual-channel-replication-enabled no
+
+        # A fake primary that completes the handshake and then replies
+        # +CONTINUE to the full resync request (PSYNC ? -1).
+        set tclsh [info nameofexecutable]
+        set script "tests/helpers/fake_redis_node.tcl"
+        exec $tclsh $script $fake_port \
+            "PING" "+PONG" \
+            "REPLCONF listening-port [srv 0 port]" "+OK" \
+            "REPLCONF capa eof capa psync2" "+OK" \
+            "REPLCONF version [s valkey_version]" "+OK" \
+            "PSYNC ? -1" "+CONTINUE" &
+        wait_for_condition 50 50 {
+            [catch {close [socket "127.0.0.1" $fake_port]}] == 0
+        } else {
+            fail "Failed to start fake primary"
+        }
+
+        wait_for_log_messages 0 {"*Primary replied +CONTINUE to a full resynchronization request*"} 0 100 50
+
+        # The replica must survive and must not consider the link established.
+        assert_equal "PONG" [r ping]
+        assert_equal "down" [s master_link_status]
+        r replicaof no one
+    }
+}
 }
