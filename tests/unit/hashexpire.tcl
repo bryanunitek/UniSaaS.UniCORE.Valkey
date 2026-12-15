@@ -563,6 +563,14 @@ start_server {tags {"hashexpire"}} {
         set e
     } {ERR *}
 
+    test {HSETEX - negative numfields that wraps when doubled returns error} {
+        r FLUSHALL
+        # LLONG_MIN + k doubles to 2k, which matches k field/value pairs.
+        assert_error {ERR numfields should be greater than 0 and match the provided number of fields} {r HSETEX myhash NX EX 100 FIELDS -9223372036854775808}
+        assert_error {ERR numfields should be greater than 0 and match the provided number of fields} {r HSETEX myhash FIELDS -9223372036854775807 field1 val1}
+        assert_equal 0 [r EXISTS myhash]
+    }
+
     test {HSETEX on a key named fields} {
         r FLUSHALL
         assert_equal 1 [r HSETEX fields FIELDS 1 f1 v1]
@@ -1666,10 +1674,10 @@ start_server {tags {"hashexpire"}} {
         r copy myhash{t} nwhash{t}
 
         # Verify initial TTL state
-        # memory_usage skips the strict check under libc malloc, where MEMORY
-        # USAGE of the copy can differ by an allocator chunk.
+        # With libc malloc, MEMORY USAGE of the copy can differ by an allocator chunk.
         assert_equal [r OBJECT ENCODING myhash{t}] [r OBJECT ENCODING nwhash{t}]
-        assert_equal [memory_usage myhash{t}] [memory_usage nwhash{t}]
+        set mem_src [r MEMORY USAGE myhash{t}]
+        assert_range [r MEMORY USAGE nwhash{t}] [expr {$mem_src - 16}] [expr {$mem_src + 16}]
         assert_equal "v1 v3 v4" [r HMGET myhash{t} f1 f3 f4]
         assert_equal "v1 v3 v4" [r HMGET nwhash{t} f1 f3 f4]
         assert_equal [r HEXPIRETIME myhash{t} FIELDS 1 f1] [r HEXPIRETIME nwhash{t} FIELDS 1 f1] 
@@ -5019,6 +5027,38 @@ start_server {tags {"hashexpire"}} {
         # Re-enable active expiration
         r DEBUG SET-ACTIVE-EXPIRE 1
     } {OK} {needs:debug}
+
+    test {RESTORE rejects a hash payload that repeats an expired field} {
+        # On this branch a hash holding field expirations is always
+        # hashtable-encoded, so DUMP emits the fields in hashtable order and
+        # RESTORE loads them into a hashtable from the start.
+        r HSETEX src{t} EX 1000 FIELDS 3 a x b y c z
+        assert_encoding hashtable src{t}
+
+        # After the type and length bytes, each pair is a field, a value and
+        # an 8-byte expiry. Expire the first field, which RESTORE loads but hides.
+        set payload [r DUMP src{t}]
+        set first [string index $payload 3]
+        set second [string index $payload 15]
+        set third [string index $payload 27]
+        assert_equal {a b c} [lsort [list $first $second $third]]
+        set payload [string replace $payload 6 13 [binary format w 1]]
+        r DEBUG SET-SKIP-CHECKSUM-VALIDATION 1
+        r DEBUG SET-ACTIVE-EXPIRE 0
+        assert_equal OK [r RESTORE dup{t} 0 $payload]
+        assert_encoding hashtable dup{t}
+        assert_equal [list 0 [r HGET src{t} $second]] [list [r HEXISTS dup{t} $first] [r HGET dup{t} $second]]
+        r DEL dup{t}
+
+        # Rename the last field to the expired first one.
+        set payload [string replace $payload 27 27 $first]
+        assert_error {*Bad data format*} {r RESTORE dup{t} 0 $payload}
+        assert_equal 0 [r EXISTS dup{t}]
+
+        r DEL src{t} dup{t}
+        r DEBUG SET-SKIP-CHECKSUM-VALIDATION 0
+        r DEBUG SET-ACTIVE-EXPIRE 1
+    } {OK} {needs:debug}
 }
 
 start_server {tags {"hashexpire"}} {
@@ -5387,5 +5427,22 @@ start_server {tags {"hashexpire aof needs:debug external:skip"} overrides {appen
             assert_equal 0 [r hexists myhash live]
             assert_equal 1 [r exists myhash]
         }
+    }
+}
+
+start_server {tags {hashexpire aof external:skip} overrides {appendonly yes appendfsync always auto-aof-rewrite-percentage 0}} {
+    test {HINCRBY preserves large integers after AOF restart} {
+        set expiry [expr {[clock milliseconds] + 600000}]
+        r hset myhash expiring 9007199254740992 persistent 9007199254740992
+        r hpexpireat myhash $expiry FIELDS 1 expiring
+
+        # Exercise both the HSETEX and HSET propagation paths.
+        assert_equal 9007199254740993 [r hincrby myhash expiring 1]
+        assert_equal 9007199254740993 [r hincrby myhash persistent 1]
+
+        restart_server 0 true false
+
+        assert_equal {9007199254740993 9007199254740993} [r hmget myhash expiring persistent]
+        assert_equal [list $expiry -1] [r hpexpiretime myhash FIELDS 2 expiring persistent]
     }
 }
